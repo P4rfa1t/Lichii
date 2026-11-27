@@ -1,15 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
 
 #include <climits>
+#include <unordered_map>
 #include <vector>
 
 #include "common/common_types.h"
+#include "video_core/buffer_cache/command_arena.h"
+#include "video_core/renderer_vulkan/vk_stream_ring.h"
 
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -33,8 +35,12 @@ class StagingBufferPool {
 public:
     static constexpr size_t NUM_SYNCS = 16;
 
+    /// clock: the buffer side's pool (EDEN_NX2_BUFFER_ARENA) tags its memory with the arena's
+    /// stamps instead of scheduler ticks. Two pools share one stream buffer's size (divisor 2).
     explicit StagingBufferPool(const Device& device, MemoryAllocator& memory_allocator,
-                               Scheduler& scheduler);
+                               Scheduler& scheduler,
+                               const VideoCommon::ArenaClock* clock = nullptr,
+                               u32 stream_divisor = 1);
     ~StagingBufferPool();
 
     StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false);
@@ -45,6 +51,10 @@ public:
     }
 
     void TickFrame();
+
+    /// Out of device memory: waits for the submitted work without submitting, then frees every
+    /// staging buffer the GPU is done with. Those handed out since the last submit stay.
+    void ReleaseMemory();
 
     /// Bytes of the cached staging buffers of a kind, idle or in use (EDEN_NX2_MEM_TRACE).
     [[nodiscard]] u64 CachedBytes(MemoryUsage usage);
@@ -63,7 +73,6 @@ private:
         u32 log2_level;
         u64 index;
         u64 tick = 0;
-        bool deferred{};
 
         StagingBufferRef Ref() const noexcept {
             return {
@@ -80,6 +89,10 @@ private:
 
     struct StagingBuffers {
         std::vector<StagingBuffer> entries;
+        /// Handed out deferred, by index, until FreeDeferred: lookups don't scan them. Tens of
+        /// thousands of copies of GPU-written command list pages stay held in Hyrule Warriors:
+        /// Age of Imprisonment fights, which made each dispatch's copies scan them all.
+        std::unordered_map<u64, StagingBuffer> deferred;
         size_t delete_index = 0;
         size_t iterate_index = 0;
     };
@@ -89,7 +102,11 @@ private:
 
     StagingBufferRef GetStreamBuffer(size_t size);
 
-    bool AreRegionsActive(size_t region_begin, size_t region_end) const;
+    /// Calls `f` with a predicate saying whether the GPU is past a stream buffer region's tick.
+    /// Without an arena clock it reads the GPU's tick once for the whole scan; with one it asks
+    /// the clock per region.
+    template <typename F>
+    auto WithRegionFree(F&& f) const;
 
     StagingBufferRef GetStagingBuffer(size_t size, MemoryUsage usage, bool deferred = false);
 
@@ -102,25 +119,24 @@ private:
 
     void ReleaseCache(MemoryUsage usage);
 
+    /// Frees every staging buffer the GPU is done with, of every kind (out of memory).
+    void ReleaseIdleBuffers();
+
     void ReleaseLevel(StagingBuffersCache& cache, size_t log2);
-    size_t Region(size_t iter) const noexcept {
-        return iter / region_size;
-    }
+    [[nodiscard]] u64 Now() const noexcept;
+    [[nodiscard]] bool IsFree(u64 tick) const noexcept;
 
     const Device& device;
     MemoryAllocator& memory_allocator;
     Scheduler& scheduler;
+    const VideoCommon::ArenaClock* clock;
 
     vk::Buffer stream_buffer;
     VkDeviceAddress stream_buffer_address{};
     std::span<u8> stream_pointer;
     VkDeviceSize stream_buffer_size;
-    VkDeviceSize region_size;
 
-    size_t iterator = 0;
-    size_t used_iterator = 0;
-    size_t free_iterator = 0;
-    std::array<u64, NUM_SYNCS> sync_ticks{};
+    StreamRing<NUM_SYNCS> stream_ring;
 
     StagingBuffersCache device_local_cache;
     StagingBuffersCache upload_cache;
